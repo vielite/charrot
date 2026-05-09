@@ -1,0 +1,4 @@
+interface:
+  display_name: "Chat Bot Chat Generator"
+  short_description: "Generate bot.py-compatible chat logs"
+  default_prompt: "Use $chat-bot-chat-generator to generate a bot.py-compatible chat.txt for topic: <topic>."
