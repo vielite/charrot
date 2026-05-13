@@ -1,9 +1,9 @@
-Jordan: Julien Mercier
-Kai: 🇪🇸Ian🇪🇸💯
-Maya: Isabel Navarro
-Sam: Andrés Domínguez Peres
-Leo: Louise
-Priya: Christine Seitzer
-Noah: Soto Ramirez
-Lina: Markus Dory
-Chris: Unknown (failed to sign in)
+user1: Julien Mercier | username=(none)
+user2: 🇪🇸Ian🇪🇸💯 | username=(none)
+user3: Isabel Navarro | username=(none)
+user4: Andrés Domínguez Peres | username=(none)
+user5: Louise | username=(none)
+user6: Christine Seitzer | username=(none)
+user7: Soto Ramirez | username=(none)
+user8: Markus Dory | username=(none)
+user9: Unknown (failed to sign in) | username=(none)

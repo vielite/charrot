@@ -17,20 +17,7 @@ DEFAULT_NVIDIA_MODEL = "meta/llama-3.1-70b-instruct"
 
 MAX_MESSAGES = 50
 
-SPEAKERS = [
-    "Jordan",
-    "Kai",
-    "Maya",
-    "Sam",
-    "Leo",
-    "Priya",
-    "Noah",
-    "Lina",
-    "Chris",
-    "Aisha",
-    "Alex",
-    "Bruno",
-]
+DEFAULT_MAPPINGS_FILE = "mappings.txt"
 
 CHAT_INSTRUCTIONS = """You generate Telegram group chat logs for a parser.
 
@@ -39,20 +26,20 @@ headings, explanations, numbering, or extra text.
 
 The format is strict:
 
-07:23 Jordan
+07:23 @username
 message body
 
-07:24 Sam
+07:24 user1
 message body
 
 Rules:
 - Use exactly the provided header lines, in exactly the provided order.
-- Each message block must start with one header line in the form HH:MM Name.
+- Each message block must start with one header line in the form HH:MM Speaker.
 - Put the message body on the next line or lines.
 - Separate message blocks with one blank line.
 - Never leave a message body empty.
 - Never start a body line with a time-looking prefix such as 08:10.
-- Use only the speaker names already present in the provided headers.
+- Use only the speaker identifiers already present in the provided headers.
 - Keep the conversation casual and realistic, like a group chat.
 - Keep most messages short. A few can be two lines if natural.
 - Add a few natural emojis to some message bodies, but not every message.
@@ -93,6 +80,11 @@ def parse_args():
         "--language",
         default="English",
         help="Language to use for message bodies. Defaults to English.",
+    )
+    parser.add_argument(
+        "--mappings",
+        default=DEFAULT_MAPPINGS_FILE,
+        help=f"Mapping file written by bot.py. Defaults to {DEFAULT_MAPPINGS_FILE}.",
     )
     parser.add_argument(
         "--model",
@@ -148,6 +140,55 @@ def validate_inputs(topic: str, hours: float, message_count: int, start_time: st
     return topic
 
 
+def parse_mapping_line(line: str) -> tuple[str, str, str] | None:
+    if ":" not in line:
+        return None
+
+    rep_name, detail = line.split(":", 1)
+    rep_name = rep_name.strip()
+    detail = detail.strip()
+    if not rep_name:
+        return None
+
+    display_name = detail
+    username = ""
+    if "|" in detail:
+        parts = [part.strip() for part in detail.split("|")]
+        display_name = parts[0]
+        for part in parts[1:]:
+            key, separator, value = part.partition("=")
+            if separator and key.strip().lower() == "username":
+                username = value.strip()
+
+    if username.lower() in {"", "(none)", "none", "null"}:
+        username = ""
+    elif not username.startswith("@"):
+        username = f"@{username}"
+
+    return rep_name, display_name, username
+
+
+def load_speakers(mapping_path: str) -> list[str]:
+    path = Path(mapping_path)
+    speakers = []
+
+    if path.exists():
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            parsed = parse_mapping_line(raw_line.strip())
+            if not parsed:
+                continue
+
+            rep_name, _display_name, username = parsed
+            speakers.append(username or rep_name)
+
+    if not speakers:
+        raise ValueError(
+            f"No users found in {mapping_path}. Run bot.py option 4 to add users first."
+        )
+
+    return speakers
+
+
 def read_env_file(path: str = ENV_FILE) -> dict[str, str]:
     env_path = Path(path)
     if not env_path.exists():
@@ -196,10 +237,13 @@ def sanitize_body(text: str) -> str:
 
 
 def choose_speaker(
-    rng: random.Random, previous_speaker: str | None, previous_count: int
+    rng: random.Random,
+    speakers: list[str],
+    previous_speaker: str | None,
+    previous_count: int,
 ) -> str:
-    choices = SPEAKERS[:]
-    if previous_speaker and previous_count >= 2:
+    choices = speakers[:]
+    if previous_speaker and previous_count >= 2 and len(choices) > 1:
         choices.remove(previous_speaker)
     return rng.choice(choices)
 
@@ -218,7 +262,11 @@ def build_time_offsets(rng: random.Random, hours: float, message_count: int) -> 
 
 
 def build_schedule(
-    topic: str, hours: float, message_count: int, start_time: str
+    topic: str,
+    hours: float,
+    message_count: int,
+    start_time: str,
+    speakers: list[str],
 ) -> list[str]:
     rng = seeded_rng(topic, hours, message_count, start_time)
     start = datetime.strptime(start_time, "%H:%M")
@@ -228,7 +276,7 @@ def build_schedule(
     previous_count = 0
 
     for offset in offsets:
-        speaker = choose_speaker(rng, previous_speaker, previous_count)
+        speaker = choose_speaker(rng, speakers, previous_speaker, previous_count)
         if speaker == previous_speaker:
             previous_count += 1
         else:
@@ -387,8 +435,9 @@ def build_chat(
     start_time: str,
     language: str,
     model: str,
+    speakers: list[str],
 ) -> str:
-    headers = build_schedule(topic, hours, message_count, start_time)
+    headers = build_schedule(topic, hours, message_count, start_time, speakers)
     retry_note = None
 
     for attempt in range(2):
@@ -410,7 +459,10 @@ def main():
         topic = validate_inputs(args.topic, args.hours, args.messages, args.start_time)
         language = clean_language(args.language)
         model = clean_model(args.model)
-        headers = build_schedule(topic, args.hours, args.messages, args.start_time)
+        speakers = load_speakers(args.mappings)
+        headers = build_schedule(
+            topic, args.hours, args.messages, args.start_time, speakers
+        )
 
         if args.print_prompt:
             print(CHAT_INSTRUCTIONS)
@@ -421,7 +473,13 @@ def main():
             return
 
         content = build_chat(
-            topic, args.hours, args.messages, args.start_time, language, model
+            topic,
+            args.hours,
+            args.messages,
+            args.start_time,
+            language,
+            model,
+            speakers,
         )
         output_path = Path(args.output)
         output_path.write_text(content, encoding="utf-8")

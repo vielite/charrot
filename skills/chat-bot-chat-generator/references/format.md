@@ -8,26 +8,23 @@
 - All following lines belong to that message body until the next `HH:MM ...` header.
 - Blank lines between messages are safe and expected.
 
-## Allowed Speaker Names
+## Allowed Speaker Identifiers
 
-Use only these names because they map to Telegram sessions in `bot.py`:
+Use identifiers from `mappings.txt` because they map to Telegram sessions in `bot.py`.
+New sessions use representative names in this pattern:
 
-- Jordan
-- Kai
-- Maya
-- Sam
-- Leo
-- Priya
-- Noah
-- Lina
-- Chris
-- Aisha
-- Alex
-- Bruno
+- user1
+- user2
+- user3
+- ...
+
+When `mappings.txt` has a real `username=@name` value, `generate_chat.py`
+can use that `@name` in headers. `bot.py` resolves `@name` back to the
+matching `userN` session at send time.
 
 ## Safe Content Rules
 
 - Do not leave message bodies empty.
 - Do not start a body line with a time-looking string such as `08:10`.
 - Prefer short casual messages that resemble a real group chat.
-- Keep speaker casing exact so `clients.get(name)` resolves correctly.
+- Keep speaker identifiers exact so `bot.py` can resolve the correct session.
