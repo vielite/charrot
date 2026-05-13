@@ -9,6 +9,7 @@ ascii_art = ('''
  ''')
 
 import json
+import os
 import random
 import re
 import time
@@ -20,8 +21,41 @@ from telethon.sync import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest
 
 # ==== SETTINGS ====
-api_id = 35973489
-api_hash = '6b1a03afd7caba42685381f7dced3e39'
+ENV_FILE = Path(".env")
+
+
+def load_env_file():
+    if not ENV_FILE.exists():
+        return
+
+    for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_env_file()
+
+try:
+    api_id = int(os.environ["TELEGRAM_API_ID"])
+except KeyError as exc:
+    raise RuntimeError("TELEGRAM_API_ID is not set in .env or the environment.") from exc
+except ValueError as exc:
+    raise RuntimeError("TELEGRAM_API_ID must be a whole number.") from exc
+
+try:
+    api_hash = os.environ["TELEGRAM_API_HASH"].strip()
+except KeyError as exc:
+    raise RuntimeError("TELEGRAM_API_HASH is not set in .env or the environment.") from exc
+
+if not api_hash:
+    raise RuntimeError("TELEGRAM_API_HASH cannot be empty.")
 
 DEFAULT_GROUP_LINK = "https://t.me/justfor_Trade"
 
@@ -32,20 +66,6 @@ DEFAULT_USER_COUNT = 12
 CONFIG_FILE = Path("bot_config.json")
 MAPPINGS_FILE = Path("mappings.txt")
 CHAT_FILE = Path("chat.txt")
-LEGACY_REP_NAMES = [
-    "Jordan",
-    "Kai",
-    "Maya",
-    "Sam",
-    "Leo",
-    "Priya",
-    "Noah",
-    "Lina",
-    "Chris",
-    "Aisha",
-    "Alex",
-    "Bruno",
-]
 # ==================
 
 
@@ -242,11 +262,6 @@ def build_speaker_aliases(profiles):
         display_name = profile.get("display_name") or ""
         if display_name:
             add(display_name, rep_name)
-
-    for index, legacy_name in enumerate(LEGACY_REP_NAMES, start=1):
-        rep_name = user_name(index)
-        if rep_name in profiles:
-            add(legacy_name, rep_name)
 
     return aliases
 
