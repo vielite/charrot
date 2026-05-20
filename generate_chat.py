@@ -6,6 +6,10 @@ import json
 import os
 import random
 import re
+import socket
+import ssl
+import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
@@ -18,6 +22,8 @@ DEFAULT_NVIDIA_MODEL = "meta/llama-3.1-70b-instruct"
 MAX_MESSAGES = 50
 
 DEFAULT_MAPPINGS_FILE = "mappings.txt"
+DEFAULT_API_TIMEOUT = 180
+DEFAULT_API_RETRIES = 3
 
 CHAT_INSTRUCTIONS = """You generate Telegram group chat logs for a parser.
 
@@ -96,6 +102,18 @@ def parse_args():
         action="store_true",
         help="Print the AI prompt and exit without calling the API.",
     )
+    parser.add_argument(
+        "--api-timeout",
+        type=float,
+        default=DEFAULT_API_TIMEOUT,
+        help=f"Seconds to wait for each AI API request. Defaults to {DEFAULT_API_TIMEOUT}.",
+    )
+    parser.add_argument(
+        "--api-retries",
+        type=int,
+        default=DEFAULT_API_RETRIES,
+        help=f"Number of AI API attempts before failing. Defaults to {DEFAULT_API_RETRIES}.",
+    )
     return parser.parse_args()
 
 
@@ -138,6 +156,13 @@ def validate_inputs(topic: str, hours: float, message_count: int, start_time: st
         raise ValueError(f"--messages must be {MAX_MESSAGES} or fewer.")
     datetime.strptime(start_time, "%H:%M")
     return topic
+
+
+def validate_api_settings(timeout: float, retries: int) -> None:
+    if timeout <= 0:
+        raise ValueError("--api-timeout must be greater than 0.")
+    if retries < 1:
+        raise ValueError("--api-retries must be at least 1.")
 
 
 def parse_mapping_line(line: str) -> tuple[str, str, str] | None:
@@ -230,6 +255,12 @@ def sanitize_body(text: str) -> str:
         line = raw_line.strip()
         if not line:
             continue
+        if re.fullmatch(
+            r"-?\s*\d{2}:\d{2}\s*\([^)]*empty line[^)]*\)",
+            line,
+            re.IGNORECASE,
+        ):
+            continue
         if re.match(r"^\d{2}:\d{2}\b", line):
             line = f"- {line}"
         lines.append(line)
@@ -316,7 +347,7 @@ Return the complete chat.txt content only.{note}
 """
 
 
-def call_ai(prompt: str, model: str) -> str:
+def call_ai_once(prompt: str, model: str, timeout: float) -> str:
     api_key = get_env_value("NVIDIA_API_KEY", "NIM_API_KEY")
     if not api_key:
         raise ValueError(
@@ -345,16 +376,65 @@ def call_ai(prompt: str, model: str) -> str:
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=90) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             response_body = response.read().decode("utf-8")
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"AI API request failed: HTTP {error.code}: {detail}") from error
     except urllib.error.URLError as error:
         raise RuntimeError(f"AI API request failed: {error}") from error
+    except (TimeoutError, socket.timeout) as error:
+        raise RuntimeError(f"AI API request timed out after {timeout:g}s: {error}") from error
+    except ssl.SSLError as error:
+        raise RuntimeError(f"AI API SSL request failed: {error}") from error
 
     data = json.loads(response_body)
     return extract_response_text(data)
+
+
+def call_ai(prompt: str, model: str, timeout: float, retries: int) -> str:
+    last_error = None
+
+    for attempt in range(1, retries + 1):
+        try:
+            return call_ai_once(prompt, model, timeout)
+        except RuntimeError as error:
+            last_error = error
+            if attempt == retries or not is_retryable_api_error(error):
+                break
+            sleep_seconds = min(2 ** (attempt - 1), 8)
+            print(
+                f"AI API attempt {attempt}/{retries} failed: {error}; "
+                f"retrying in {sleep_seconds}s...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(sleep_seconds)
+
+    raise RuntimeError(
+        f"AI API request failed after {retries} attempt(s): {last_error}"
+    ) from last_error
+
+
+def is_retryable_api_error(error: RuntimeError) -> bool:
+    message = str(error).lower()
+    retryable_markers = (
+        "timed out",
+        "timeout",
+        "temporary failure",
+        "connection reset",
+        "connection aborted",
+        "remote end closed",
+        "http 408",
+        "http 409",
+        "http 425",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+    )
+    return any(marker in message for marker in retryable_markers)
 
 
 def extract_response_text(response: dict) -> str:
@@ -436,13 +516,15 @@ def build_chat(
     language: str,
     model: str,
     speakers: list[str],
+    api_timeout: float,
+    api_retries: int,
 ) -> str:
     headers = build_schedule(topic, hours, message_count, start_time, speakers)
     retry_note = None
 
     for attempt in range(2):
         prompt = build_prompt(topic, hours, headers, language, retry_note)
-        generated = call_ai(prompt, model)
+        generated = call_ai(prompt, model, api_timeout, api_retries)
         try:
             return validate_and_normalize_chat(generated, headers)
         except ValueError as error:
@@ -457,6 +539,7 @@ def main():
     try:
         args = parse_args()
         topic = validate_inputs(args.topic, args.hours, args.messages, args.start_time)
+        validate_api_settings(args.api_timeout, args.api_retries)
         language = clean_language(args.language)
         model = clean_model(args.model)
         speakers = load_speakers(args.mappings)
@@ -480,6 +563,8 @@ def main():
             language,
             model,
             speakers,
+            args.api_timeout,
+            args.api_retries,
         )
         output_path = Path(args.output)
         output_path.write_text(content, encoding="utf-8")
