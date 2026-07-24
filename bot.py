@@ -1,21 +1,19 @@
-ascii_art = ('''
- _______  __   __  _______  ______    ______    _______  _______
-|       ||  | |  ||   _   ||    _ |  |    _ |  |       ||       |
-|       ||  |_|  ||  |_|  ||   | ||  |   | ||  |   _   ||_     _|
-|       ||       ||       ||   |_||_ |   |_||_ |  | |  |  |   |
-|      _||       ||       ||    __  ||    __  ||  |_|  |  |   |
-|     |_ |   _   ||   _   ||   |  | ||   |  | ||       |  |   |
-|_______||__| |__||__| |__||___|  |_||___|  |_||_______|  |___|
- ''')
+ascii_art = '''
+┏━╸╻ ╻┏━┓┏━┓┏━┓┏━┓╺┳╸
+┃  ┣━┫┣━┫┣┳┛┣┳┛┃ ┃ ┃
+┗━╸╹ ╹╹ ╹╹┗╸╹┗╸┗━┛ ╹
+'''
 
 import json
 import os
 import random
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
+import generate_chat as chat_generator
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.sync import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -62,11 +60,34 @@ DEFAULT_GROUP_LINK = "https://t.me/justfor_Trade"
 TEST_MODE = True
 TEST_TOTAL_DURATION_HOURS = 24
 
-DEFAULT_USER_COUNT = 12
 CONFIG_FILE = Path("bot_config.json")
 MAPPINGS_FILE = Path("mappings.txt")
 CHAT_FILE = Path("chat.txt")
 # ==================
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+BRIGHT_BLUE = "\033[94m"
+ORANGE = "\033[38;5;208m"
+
+
+def colors_enabled():
+    if "NO_COLOR" in os.environ:
+        return False
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    return sys.stdout.isatty() and os.environ.get("TERM", "").lower() != "dumb"
+
+
+def paint(text, *styles, enabled):
+    if not enabled:
+        return text
+    return f"{''.join(styles)}{text}{RESET}"
+
+
+def clear_terminal():
+    if sys.stdout.isatty():
+        print("\033[2J\033[H", end="")
 
 
 def user_name(index):
@@ -145,16 +166,22 @@ def max_user_index(profiles):
     return max(indexes) if indexes else 0
 
 
-def ensure_default_mappings():
+def ensure_mappings_for_count(user_count):
     profiles = read_mappings()
-    if profiles:
-        return profiles
+    next_index = max_user_index(profiles) + 1
+    mappings_added = False
 
-    profiles = {
-        user_name(index): {"display_name": "Unknown (not signed in)", "username": ""}
-        for index in range(1, DEFAULT_USER_COUNT + 1)
-    }
-    write_mappings(profiles)
+    while len(profiles) < user_count:
+        rep_name = user_name(next_index)
+        profiles[rep_name] = {
+            "display_name": "Unknown (not signed in)",
+            "username": "",
+        }
+        next_index += 1
+        mappings_added = True
+
+    if mappings_added:
+        write_mappings(profiles)
     return profiles
 
 
@@ -301,13 +328,23 @@ def parse_chat_file():
 def start_bot():
     config = load_config()
     group_link = config["group_link"]
-    profiles = ensure_default_mappings()
-    aliases = build_speaker_aliases(profiles)
+    user_count = prompt_int(
+        "How many users do you want to add to the group? ",
+        minimum=1,
+    )
+    profiles = ensure_mappings_for_count(user_count)
+    selected_accounts = sorted(profiles, key=account_sort_key)[:user_count]
+    print("Selected accounts: " + ", ".join(selected_accounts))
+    active_profiles = {
+        rep_name: profiles[rep_name]
+        for rep_name in selected_accounts
+    }
+    aliases = build_speaker_aliases(active_profiles)
     clients = {}
     peers = {}
 
     try:
-        for rep_name in sorted(profiles, key=account_sort_key):
+        for rep_name in selected_accounts:
             print(f"Connecting {rep_name}...")
             try:
                 client, peer, profile = connect_account(rep_name, group_link)
@@ -325,7 +362,11 @@ def start_bot():
             profiles[rep_name] = profile
             write_mappings(profiles)
 
-        aliases = build_speaker_aliases(profiles)
+        active_profiles = {
+            rep_name: profiles[rep_name]
+            for rep_name in selected_accounts
+        }
+        aliases = build_speaker_aliases(active_profiles)
         messages_to_send = parse_chat_file()
         if not messages_to_send:
             print("No messages found in chat.txt")
@@ -436,20 +477,38 @@ def add_users():
     print(f"Added {count} user(s).")
 
 
-def print_menu():
+def generate_chat_from_menu(color):
+    chat_generator.run_interactive_generator(
+        output=str(CHAT_FILE),
+        mappings=str(MAPPINGS_FILE),
+        color=color,
+    )
+
+
+def print_menu(color):
     print()
-    print("1. Start")
-    print("2. Change group")
-    print("3. Delete number")
-    print("4. Add user(s)")
-    print("5. Exit")
+    for option in (
+        "1. Start",
+        "2. Change group",
+        "3. Delete number",
+        "4. Add user(s)",
+        "5. Generate chat",
+        "6. Exit",
+    ):
+        print(paint(option, BOLD, BRIGHT_BLUE, enabled=color))
 
 
 def main():
-    print(ascii_art)
+    color = colors_enabled()
+    clear_terminal()
+    print(paint(ascii_art, BOLD, ORANGE, enabled=color))
+    author_label = paint("author:", ORANGE, enabled=color)
+    author_name = paint("vielite", BOLD, ORANGE, enabled=color)
+    print(f"{author_label}{author_name}")
     while True:
-        print_menu()
-        choice = input("Choose an option: ").strip()
+        print_menu(color)
+        prompt = paint("Choose an option: ", BRIGHT_BLUE, enabled=color)
+        choice = input(prompt).strip()
         if choice == "1":
             start_bot()
         elif choice == "2":
@@ -459,10 +518,12 @@ def main():
         elif choice == "4":
             add_users()
         elif choice == "5":
+            generate_chat_from_menu(color)
+        elif choice == "6":
             print("All done.")
             return
         else:
-            print("Choose 1, 2, 3, 4, or 5.")
+            print("Choose 1, 2, 3, 4, 5, or 6.")
 
 
 if __name__ == "__main__":

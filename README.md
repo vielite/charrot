@@ -39,24 +39,48 @@ python3 bot.py
 
 Menu options:
 
-1. `Start` - connect all mapped users and replay `chat.txt`
+1. `Start` - ask how many users to add/use, show the selected accounts, connect them, and replay `chat.txt`
 2. `Change group` - update the Telegram group link
 3. `Delete number` - delete a specific `userN` session and its mapping entry
 4. `Add user(s)` - create more `userN` sessions and update `mappings.txt`
-5. `Exit`
+5. `Generate chat` - create `chat.txt` through the interactive generator
+6. `Exit`
 
 ### `generate_chat.py`
 
-Generate a new chat:
+The generator is available directly from option 5 in `bot.py`. It reuses the
+compact orange CHARROT banner already shown by the bot instead of displaying
+separate artwork.
+
+You can still launch its interactive prompts directly:
 
 ```bash
-python3 generate_chat.py --topic "web3 security" --hours 6 --output chat.txt
+python3 generate_chat.py
+```
+
+The menu asks for:
+
+1. Chat language
+2. Chat topic
+3. Duration in hours
+4. Number of generated messages
+
+Press Enter at the language prompt to use English, or at the message-count
+prompt to generate 36 messages. Colors are enabled automatically in supported
+terminals, including Termux.
+
+You can also generate a chat directly with command-line options:
+
+```bash
+python3 generate_chat.py --topic "web3 security" --hours 6 --language English --messages 36 --output chat.txt
 ```
 
 Useful options:
 
-- `--topic` - required topic for the conversation
-- `--hours` - required duration to spread messages across
+- `--menu` - explicitly launch the interactive generator
+- `--no-color` - disable menu colors
+- `--topic` - topic for the conversation; required in command-line mode
+- `--hours` - duration to spread messages across; required in command-line mode
 - `--messages` - number of message blocks to generate
 - `--start-time` - first timestamp, defaults to `07:23`
 - `--language` - body language, defaults to English

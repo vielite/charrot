@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -24,6 +25,17 @@ MAX_MESSAGES = 50
 DEFAULT_MAPPINGS_FILE = "mappings.txt"
 DEFAULT_API_TIMEOUT = 180
 DEFAULT_API_RETRIES = 3
+DEFAULT_LANGUAGE = "English"
+DEFAULT_MESSAGE_COUNT = 36
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+BRIGHT_RED = "\033[91m"
+BRIGHT_GREEN = "\033[92m"
+BRIGHT_YELLOW = "\033[93m"
+BRIGHT_MAGENTA = "\033[95m"
+BRIGHT_CYAN = "\033[96m"
+BRIGHT_WHITE = "\033[97m"
 
 CHAT_INSTRUCTIONS = """You generate Telegram group chat logs for a parser.
 
@@ -57,13 +69,25 @@ Rules:
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Generate a bot.py-compatible chat.txt from a topic using an AI API."
+        description=(
+            "Generate a bot.py-compatible chat.txt using an interactive menu "
+            "or command-line options."
+        )
     )
-    parser.add_argument("--topic", required=True, help="Topic to build the chat around.")
+    parser.add_argument(
+        "--menu",
+        action="store_true",
+        help="Open the interactive generator menu. This happens automatically with no options.",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable colors in the interactive menu.",
+    )
+    parser.add_argument("--topic", help="Topic to build the chat around.")
     parser.add_argument(
         "--hours",
         type=float,
-        required=True,
         help="Total duration to spread the messages across, in hours.",
     )
     parser.add_argument(
@@ -74,8 +98,10 @@ def parse_args():
     parser.add_argument(
         "--messages",
         type=int,
-        default=36,
-        help=f"Number of messages to generate. Defaults to 36. Maximum is {MAX_MESSAGES}.",
+        help=(
+            f"Number of messages to generate. Defaults to "
+            f"{DEFAULT_MESSAGE_COUNT}. Maximum is {MAX_MESSAGES}."
+        ),
     )
     parser.add_argument(
         "--start-time",
@@ -84,8 +110,7 @@ def parse_args():
     )
     parser.add_argument(
         "--language",
-        default="English",
-        help="Language to use for message bodies. Defaults to English.",
+        help=f"Language to use for message bodies. Defaults to {DEFAULT_LANGUAGE}.",
     )
     parser.add_argument(
         "--mappings",
@@ -114,7 +139,153 @@ def parse_args():
         default=DEFAULT_API_RETRIES,
         help=f"Number of AI API attempts before failing. Defaults to {DEFAULT_API_RETRIES}.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    generation_options_supplied = any(
+        value is not None
+        for value in (args.topic, args.hours, args.language, args.messages)
+    )
+    args.interactive = args.menu or not generation_options_supplied
+
+    if not args.interactive:
+        missing = []
+        if args.topic is None:
+            missing.append("--topic")
+        if args.hours is None:
+            missing.append("--hours")
+        if missing:
+            parser.error(
+                f"{' and '.join(missing)} required in command-line mode; "
+                "run without generation options to use the menu"
+            )
+
+    return args
+
+
+def colors_enabled(disabled: bool = False) -> bool:
+    if disabled or "NO_COLOR" in os.environ:
+        return False
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    return sys.stdout.isatty() and os.environ.get("TERM", "").lower() != "dumb"
+
+
+def paint(text: str, *styles: str, enabled: bool) -> str:
+    if not enabled:
+        return text
+    return f"{''.join(styles)}{text}{RESET}"
+
+
+def prompt_prefix(label: str, default: str | None, color: bool) -> str:
+    marker = paint("(~)", BOLD, BRIGHT_GREEN, enabled=color)
+    prompt_label = paint(label, BRIGHT_CYAN, enabled=color)
+    default_text = ""
+    if default is not None:
+        default_text = " " + paint(f"[{default}]", BRIGHT_YELLOW, enabled=color)
+    colon = paint(":", BRIGHT_MAGENTA, enabled=color)
+    return f"{marker} {prompt_label}{default_text}{colon} "
+
+
+def print_input_error(message: str, color: bool) -> None:
+    marker = paint("(!)", BOLD, BRIGHT_RED, enabled=color)
+    print(f"{marker} {paint(message, BRIGHT_RED, enabled=color)}")
+
+
+def prompt_text(
+    label: str,
+    color: bool,
+    default: str | None = None,
+) -> str:
+    while True:
+        answer = input(prompt_prefix(label, default, color)).strip()
+        if answer:
+            return answer
+        if default is not None:
+            return default
+        print_input_error("A value is required.", color)
+
+
+def prompt_hours(label: str, color: bool, default: float | None = None) -> float:
+    default_text = f"{default:g}" if default is not None else None
+    while True:
+        answer = prompt_text(label, color, default_text)
+        try:
+            value = float(answer)
+        except ValueError:
+            print_input_error("Enter a number, for example 6 or 1.5.", color)
+            continue
+        if value <= 0:
+            print_input_error("Hours must be greater than 0.", color)
+            continue
+        return value
+
+
+def prompt_message_count(
+    label: str,
+    color: bool,
+    default: int = DEFAULT_MESSAGE_COUNT,
+) -> int:
+    while True:
+        answer = prompt_text(label, color, str(default))
+        try:
+            value = int(answer)
+        except ValueError:
+            print_input_error("Enter a whole number.", color)
+            continue
+        if value < 1 or value > MAX_MESSAGES:
+            print_input_error(f"Enter a number from 1 to {MAX_MESSAGES}.", color)
+            continue
+        return value
+
+
+def collect_interactive_settings(args, color: bool) -> tuple[str, str, float, int]:
+    print()
+    print(paint("Chat Generator", BOLD, BRIGHT_MAGENTA, enabled=color))
+    print()
+    language = prompt_text(
+        "Chat language",
+        color,
+        args.language or DEFAULT_LANGUAGE,
+    )
+    topic = prompt_text("Chat topic", color, args.topic)
+    hours = prompt_hours("Duration in hours", color, args.hours)
+    default_messages = (
+        args.messages if args.messages is not None else DEFAULT_MESSAGE_COUNT
+    )
+    messages = prompt_message_count(
+        f"Number of messages (1-{MAX_MESSAGES})",
+        color,
+        default_messages,
+    )
+    return language, topic, hours, messages
+
+
+def print_generation_summary(
+    language: str,
+    topic: str,
+    hours: float,
+    messages: int,
+    output: str,
+    color: bool,
+) -> None:
+    heading = paint("Generation settings", BOLD, BRIGHT_MAGENTA, enabled=color)
+    label_style = BRIGHT_CYAN
+    value_style = BRIGHT_WHITE
+    print()
+    print(heading)
+    for label, value in (
+        ("Language", language),
+        ("Topic", topic),
+        ("Duration", f"{hours:g} hour(s)"),
+        ("Messages", str(messages)),
+        ("Output", output),
+    ):
+        styled_label = paint(f"{label:>10}", label_style, enabled=color)
+        styled_value = paint(value, BOLD, value_style, enabled=color)
+        print(f"{styled_label}  {styled_value}")
+    print()
+    marker = paint("(>)", BOLD, BRIGHT_YELLOW, enabled=color)
+    message = paint("Generating chat with NVIDIA AI...", BRIGHT_YELLOW, enabled=color)
+    print(f"{marker} {message}", flush=True)
 
 
 def seeded_rng(topic: str, hours: float, message_count: int, start_time: str) -> random.Random:
@@ -208,7 +379,7 @@ def load_speakers(mapping_path: str) -> list[str]:
 
     if not speakers:
         raise ValueError(
-            f"No users found in {mapping_path}. Run bot.py option 4 to add users first."
+            f"No users found in {mapping_path}. Use Add user(s) in bot.py first."
         )
 
     return speakers
@@ -387,6 +558,8 @@ def call_ai_once(prompt: str, model: str, timeout: float) -> str:
         raise RuntimeError(f"AI API request timed out after {timeout:g}s: {error}") from error
     except ssl.SSLError as error:
         raise RuntimeError(f"AI API SSL request failed: {error}") from error
+    except (http.client.HTTPException, OSError) as error:
+        raise RuntimeError(f"AI API connection failed: {error}") from error
 
     data = json.loads(response_body)
     return extract_response_text(data)
@@ -394,8 +567,10 @@ def call_ai_once(prompt: str, model: str, timeout: float) -> str:
 
 def call_ai(prompt: str, model: str, timeout: float, retries: int) -> str:
     last_error = None
+    attempts_made = 0
 
     for attempt in range(1, retries + 1):
+        attempts_made = attempt
         try:
             return call_ai_once(prompt, model, timeout)
         except RuntimeError as error:
@@ -412,7 +587,7 @@ def call_ai(prompt: str, model: str, timeout: float, retries: int) -> str:
             time.sleep(sleep_seconds)
 
     raise RuntimeError(
-        f"AI API request failed after {retries} attempt(s): {last_error}"
+        f"AI API request failed after {attempts_made} attempt(s): {last_error}"
     ) from last_error
 
 
@@ -423,7 +598,7 @@ def is_retryable_api_error(error: RuntimeError) -> bool:
         "timeout",
         "temporary failure",
         "connection reset",
-        "connection aborted",
+        "connection abort",
         "remote end closed",
         "http 408",
         "http 409",
@@ -535,16 +710,27 @@ def build_chat(
     raise RuntimeError("Failed to generate valid chat.")
 
 
-def main():
+def run_generator(args, color: bool) -> int:
     try:
-        args = parse_args()
-        topic = validate_inputs(args.topic, args.hours, args.messages, args.start_time)
+        if args.interactive:
+            language, topic, hours, messages = collect_interactive_settings(args, color)
+        else:
+            language = args.language or DEFAULT_LANGUAGE
+            topic = args.topic
+            hours = args.hours
+            messages = (
+                args.messages
+                if args.messages is not None
+                else DEFAULT_MESSAGE_COUNT
+            )
+
+        topic = validate_inputs(topic, hours, messages, args.start_time)
         validate_api_settings(args.api_timeout, args.api_retries)
-        language = clean_language(args.language)
+        language = clean_language(language)
         model = clean_model(args.model)
         speakers = load_speakers(args.mappings)
         headers = build_schedule(
-            topic, args.hours, args.messages, args.start_time, speakers
+            topic, hours, messages, args.start_time, speakers
         )
 
         if args.print_prompt:
@@ -552,13 +738,23 @@ def main():
             print()
             print(f"NVIDIA model: {model}")
             print()
-            print(build_prompt(topic, args.hours, headers, language))
-            return
+            print(build_prompt(topic, hours, headers, language))
+            return 0
+
+        if args.interactive:
+            print_generation_summary(
+                language,
+                topic,
+                hours,
+                messages,
+                args.output,
+                color,
+            )
 
         content = build_chat(
             topic,
-            args.hours,
-            args.messages,
+            hours,
+            messages,
             args.start_time,
             language,
             model,
@@ -568,13 +764,58 @@ def main():
         )
         output_path = Path(args.output)
         output_path.write_text(content, encoding="utf-8")
-        print(
-            f"Wrote {args.messages} messages about '{topic}' over "
-            f"{args.hours:g} hour(s) to {output_path}"
+        marker = paint("(+)", BOLD, BRIGHT_GREEN, enabled=color)
+        result = (
+            f"Wrote {messages} messages about '{topic}' over "
+            f"{hours:g} hour(s) to {output_path}"
         )
+        print(f"{marker} {paint(result, BRIGHT_GREEN, enabled=color)}")
+        return 0
+    except (EOFError, KeyboardInterrupt):
+        print()
+        marker = paint("(!)", BOLD, BRIGHT_YELLOW, enabled=color)
+        print(f"{marker} Generation cancelled.", file=sys.stderr)
+        return 130
     except (ValueError, RuntimeError, json.JSONDecodeError) as error:
-        raise SystemExit(f"error: {error}") from error
+        label = paint("error:", BOLD, BRIGHT_RED, enabled=color)
+        print(f"{label} {error}", file=sys.stderr)
+        return 1
+
+
+def run_interactive_generator(
+    output: str = "chat.txt",
+    mappings: str = DEFAULT_MAPPINGS_FILE,
+    start_time: str = "07:23",
+    model: str | None = None,
+    api_timeout: float = DEFAULT_API_TIMEOUT,
+    api_retries: int = DEFAULT_API_RETRIES,
+    color: bool | None = None,
+    print_prompt: bool = False,
+) -> int:
+    args = argparse.Namespace(
+        interactive=True,
+        topic=None,
+        hours=None,
+        output=output,
+        messages=None,
+        start_time=start_time,
+        language=None,
+        mappings=mappings,
+        model=model,
+        print_prompt=print_prompt,
+        api_timeout=api_timeout,
+        api_retries=api_retries,
+    )
+    if color is None:
+        color = colors_enabled()
+    return run_generator(args, color)
+
+
+def main() -> int:
+    args = parse_args()
+    color = colors_enabled(args.no_color)
+    return run_generator(args, color)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
