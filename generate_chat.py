@@ -18,7 +18,7 @@ from pathlib import Path
 
 ENV_FILE = ".env"
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_NVIDIA_MODEL = "deepseek-ai/deepseek-v4-flash-0731"
+DEFAULT_NVIDIA_MODEL = "moonshotai/kimi-k3"
 
 MAX_MESSAGES = 50
 
