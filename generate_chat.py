@@ -18,7 +18,7 @@ from pathlib import Path
 
 ENV_FILE = ".env"
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_NVIDIA_MODEL = "moonshotai/kimi-k3"
+DEFAULT_NVIDIA_MODEL = "moonshotai/kimi-k3.1-pro"
 
 MAX_MESSAGES = 50
 
