@@ -4,10 +4,14 @@ ascii_art = '''
 ┗━╸╹ ╹╹ ╹╹┗╸╹┗╸┗━┛ ╹
 '''
 
+import argparse
 import json
 import os
 import random
 import re
+import shutil
+import signal
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -63,7 +67,12 @@ TEST_TOTAL_DURATION_HOURS = 24
 CONFIG_FILE = Path("bot_config.json")
 MAPPINGS_FILE = Path("mappings.txt")
 CHAT_FILE = Path("chat.txt")
+PID_FILE = Path("charrot.pid")
+LOG_FILE = Path("charrot.log")
 # ==================
+
+WAKE_LOCK_CMD = "termux-wake-lock"
+WAKE_UNLOCK_CMD = "termux-wake-unlock"
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -248,9 +257,19 @@ def ensure_joined(client, group_link, name):
         print(f"{name} failed to join group: {e}")
 
 
-def connect_account(rep_name, group_link=None):
+def connect_account(rep_name, group_link=None, allow_login=True):
     client = TelegramClient(session_name(rep_name), api_id, api_hash)
-    client.start()
+    if allow_login:
+        client.start()
+    else:
+        # A detached worker has no terminal, so never let Telethon prompt
+        # for a phone number or login code here.
+        client.connect()
+        if not client.is_user_authorized():
+            client.disconnect()
+            raise RuntimeError(
+                f"{rep_name} is not signed in; run 'Add user(s)' interactively first"
+            )
 
     me = client.get_me()
     profile = {
@@ -325,21 +344,27 @@ def parse_chat_file():
     return messages_to_send
 
 
-def start_bot():
+def run_sender(user_count, allow_login=True, create_missing=True):
+    if user_count < 1:
+        print("At least one account is required.")
+        return 2
+
     config = load_config()
     group_link = config["group_link"]
-    user_count = prompt_int(
-        "How many users do you want to add to the group? ",
-        minimum=1,
-    )
-    profiles = ensure_mappings_for_count(user_count)
+    profiles = read_mappings()
+
+    if create_missing:
+        profiles = ensure_mappings_for_count(user_count)
+    elif user_count > len(profiles):
+        print(
+            f"Only {len(profiles)} account(s) are configured in mappings.txt; "
+            f"cannot use {user_count}."
+        )
+        print("Run 'python bot.py' and choose 'Add user(s)' to sign in more accounts.")
+        return 2
+
     selected_accounts = sorted(profiles, key=account_sort_key)[:user_count]
     print("Selected accounts: " + ", ".join(selected_accounts))
-    active_profiles = {
-        rep_name: profiles[rep_name]
-        for rep_name in selected_accounts
-    }
-    aliases = build_speaker_aliases(active_profiles)
     clients = {}
     peers = {}
 
@@ -347,13 +372,21 @@ def start_bot():
         for rep_name in selected_accounts:
             print(f"Connecting {rep_name}...")
             try:
-                client, peer, profile = connect_account(rep_name, group_link)
+                client, peer, profile = connect_account(
+                    rep_name,
+                    group_link,
+                    allow_login=allow_login,
+                )
             except Exception as e:
-                profiles[rep_name] = {
-                    "display_name": "Unknown (failed to sign in)",
-                    "username": "",
-                }
-                write_mappings(profiles)
+                current = profiles.get(rep_name, {})
+                if not current.get("display_name") or current.get(
+                    "display_name", ""
+                ).startswith("Unknown"):
+                    profiles[rep_name] = {
+                        "display_name": "Unknown (failed to sign in)",
+                        "username": "",
+                    }
+                    write_mappings(profiles)
                 print(f"Could not sign in {rep_name}: {e}")
                 continue
 
@@ -370,7 +403,7 @@ def start_bot():
         messages_to_send = parse_chat_file()
         if not messages_to_send:
             print("No messages found in chat.txt")
-            return
+            return 1
 
         print(f"Starting test: {len(messages_to_send)} messages over {TEST_TOTAL_DURATION_HOURS} hours.")
 
@@ -410,6 +443,273 @@ def start_bot():
         print("Closing connections...")
         for client in clients.values():
             client.disconnect()
+
+    return 0
+
+
+def start_bot():
+    user_count = prompt_int(
+        "How many users do you want to add to the group? ",
+        minimum=1,
+    )
+    profiles = read_mappings()
+    if user_count > len(profiles):
+        print(
+            f"Only {len(profiles)} account(s) are configured. "
+            "Use 'Add user(s)' to sign in more accounts first."
+        )
+        return
+    answer = input(
+        "Run in the background so it keeps sending after you leave Termux? [Y/n]: "
+    ).strip().lower()
+    if answer in {"n", "no"}:
+        run_sender(user_count)
+    else:
+        spawn_worker(user_count)
+
+
+# ==== BACKGROUND MODE ====
+
+def termux_command_available(name):
+    return shutil.which(name) is not None
+
+
+def acquire_wake_lock():
+    if not termux_command_available(WAKE_LOCK_CMD):
+        return False
+    try:
+        subprocess.run(
+            [WAKE_LOCK_CMD],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return False
+    return True
+
+
+def release_wake_lock():
+    if not termux_command_available(WAKE_UNLOCK_CMD):
+        return False
+    try:
+        subprocess.run(
+            [WAKE_UNLOCK_CMD],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return False
+    return True
+
+
+def read_pid():
+    try:
+        return int(PID_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+    # A process that exited but has not been reaped yet is a zombie. It still
+    # answers os.kill(pid, 0), so check /proc on Linux/Termux and treat it
+    # as stopped.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        if stat.rsplit(")", 1)[1].split()[0] == "Z":
+            return False
+    except (OSError, IndexError):
+        pass
+
+    return True
+
+
+def looks_like_worker(pid):
+    """Best-effort guard against a stale PID that was reused."""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return True
+    return b"_worker" in cmdline
+
+
+def running_pid():
+    pid = read_pid()
+    if pid_alive(pid) and looks_like_worker(pid):
+        return pid
+    if PID_FILE.exists():
+        try:
+            PID_FILE.unlink()
+        except OSError:
+            pass
+    return None
+
+
+def rotate_log_if_needed(limit=1_000_000):
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > limit:
+            backup = LOG_FILE.with_name(LOG_FILE.name + ".1")
+            if backup.exists():
+                backup.unlink()
+            LOG_FILE.rename(backup)
+    except OSError:
+        pass
+
+
+def spawn_worker(user_count):
+    existing = running_pid()
+    if existing:
+        print(f"A background sender is already running (pid {existing}).")
+        print("Stop it first with 'python bot.py stop'.")
+        return False
+
+    rotate_log_if_needed()
+
+    script = Path(__file__).resolve()
+    command = [sys.executable, str(script), "_worker", "--users", str(user_count)]
+    environment = dict(os.environ)
+    environment["CHARROT_BACKGROUND"] = "1"
+
+    try:
+        with LOG_FILE.open("ab") as log:
+            process = subprocess.Popen(
+                command,
+                cwd=os.getcwd(),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+                env=environment,
+            )
+    except OSError as exc:
+        print(f"Could not start the background sender: {exc}")
+        return False
+
+    PID_FILE.write_text(f"{process.pid}\n", encoding="utf-8")
+    print(f"Background sender started (pid {process.pid}).")
+    print(f"Log file: {LOG_FILE.resolve()}")
+    if termux_command_available(WAKE_LOCK_CMD):
+        print("The sender will hold a Termux wake lock while it runs.")
+    else:
+        print("termux-wake-lock not found; use the Termux notification wake lock instead.")
+    print("Check it with 'python bot.py status', stop it with 'python bot.py stop'.")
+    return True
+
+
+def stop_worker():
+    pid = running_pid()
+    if not pid:
+        if PID_FILE.exists():
+            try:
+                PID_FILE.unlink()
+            except OSError:
+                pass
+        release_wake_lock()
+        print("No background sender is running.")
+        return
+
+    print(f"Stopping background sender (pid {pid})...")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    deadline = time.time() + 10
+    while time.time() < deadline and pid_alive(pid):
+        time.sleep(0.2)
+
+    if pid_alive(pid):
+        print("Sender did not stop in time; forcing it.")
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        time.sleep(0.2)
+
+    try:
+        PID_FILE.unlink()
+    except OSError:
+        pass
+    release_wake_lock()
+    print("Stopped.")
+
+
+def read_last_lines(path, count):
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.readlines()[-count:]
+    except OSError:
+        return []
+
+
+def show_status():
+    pid = running_pid()
+    if pid:
+        print(f"Background sender: RUNNING (pid {pid})")
+    else:
+        print("Background sender: not running")
+    print(f"Log file: {LOG_FILE.resolve()}")
+
+    lines = read_last_lines(LOG_FILE, 5)
+    if lines:
+        print("Last log lines:")
+        print("".join(lines), end="" if lines[-1].endswith("\n") else "\n")
+
+
+def show_logs(count=50):
+    lines = read_last_lines(LOG_FILE, count)
+    if not lines:
+        print(f"No log output yet ({LOG_FILE}).")
+        return
+    print("".join(lines), end="" if lines[-1].endswith("\n") else "\n")
+
+
+def _raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def worker_main(user_count):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
+
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    acquire_wake_lock()
+    started = datetime.now().isoformat(timespec="seconds")
+    print(f"[{started}] CHARROT background sender started (pid {os.getpid()}).")
+
+    try:
+        run_sender(user_count, allow_login=False, create_missing=False)
+    except KeyboardInterrupt:
+        print("\nStopping background sender...")
+    finally:
+        release_wake_lock()
+        try:
+            PID_FILE.unlink()
+        except OSError:
+            pass
+        stopped = datetime.now().isoformat(timespec="seconds")
+        print(f"[{stopped}] Background sender stopped.")
+
+# ==== END BACKGROUND MODE ====
 
 
 def change_group():
@@ -482,6 +782,8 @@ def generate_chat_from_menu(color):
         output=str(CHAT_FILE),
         mappings=str(MAPPINGS_FILE),
         color=color,
+        api_timeout=900,
+        api_retries=2,
     )
 
 
@@ -493,12 +795,14 @@ def print_menu(color):
         "3. Delete number",
         "4. Add user(s)",
         "5. Generate chat",
-        "6. Exit",
+        "6. Background status",
+        "7. Stop background",
+        "8. Exit",
     ):
         print(paint(option, BOLD, BRIGHT_BLUE, enabled=color))
 
 
-def main():
+def run_menu():
     color = colors_enabled()
     clear_terminal()
     print(paint(ascii_art, BOLD, ORANGE, enabled=color))
@@ -520,10 +824,116 @@ def main():
         elif choice == "5":
             generate_chat_from_menu(color)
         elif choice == "6":
+            show_status()
+        elif choice == "7":
+            stop_worker()
+        elif choice == "8":
             print("All done.")
             return
         else:
-            print("Choose 1, 2, 3, 4, 5, or 6.")
+            print("Choose 1, 2, 3, 4, 5, 6, 7, or 8.")
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        prog="bot.py",
+        description=(
+            "CHARROT Telegram chat automation. Run without arguments for the "
+            "interactive menu, or use 'start' to launch a Termux-friendly "
+            "background sender."
+        ),
+    )
+    subparsers = parser.add_subparsers(
+        dest="command",
+        metavar="{start,stop,status,logs,menu}",
+    )
+
+    start = subparsers.add_parser(
+        "start",
+        help="Send chat.txt in a detached background process (or in the foreground).",
+    )
+    start.add_argument(
+        "--users",
+        type=int,
+        help="Number of accounts to use. Defaults to every account in mappings.txt.",
+    )
+    start.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Stay attached to this terminal and allow interactive sign-in.",
+    )
+
+    subparsers.add_parser("stop", help="Stop the background sender.")
+    subparsers.add_parser("status", help="Show whether the background sender is running.")
+    logs = subparsers.add_parser("logs", help="Show recent background sender output.")
+    logs.add_argument(
+        "-n",
+        "--lines",
+        type=int,
+        default=50,
+        help="Number of log lines to show. Defaults to 50.",
+    )
+    subparsers.add_parser("menu", help="Open the interactive menu (default).")
+
+    worker = subparsers.add_parser("_worker", help=argparse.SUPPRESS)
+    worker.add_argument("--users", type=int, required=True)
+    # argparse still prints SUPPRESS for subparsers, so drop the internal
+    # worker entry from the help listing manually.
+    subparsers._choices_actions = [
+        action for action in subparsers._choices_actions if action.dest != "_worker"
+    ]
+
+    return parser
+
+
+def main(argv=None):
+    args = build_arg_parser().parse_args(argv)
+
+    if args.command in (None, "menu"):
+        run_menu()
+        return
+
+    if args.command == "_worker":
+        if args.users < 1:
+            print("--users must be 1 or higher.")
+            return
+        worker_main(args.users)
+        return
+
+    if args.command == "stop":
+        stop_worker()
+        return
+
+    if args.command == "status":
+        show_status()
+        return
+
+    if args.command == "logs":
+        show_logs(max(1, args.lines))
+        return
+
+    if args.command == "start":
+        if args.users is not None and args.users < 1:
+            print("--users must be 1 or higher.")
+            return
+        profiles = read_mappings()
+        user_count = args.users if args.users is not None else len(profiles)
+        if user_count < 1:
+            print("No accounts found in mappings.txt.")
+            print("Run 'python bot.py' and choose 'Add user(s)' first.")
+            return
+        if user_count > len(profiles):
+            print(
+                f"Only {len(profiles)} account(s) are configured in mappings.txt; "
+                f"cannot use {user_count}."
+            )
+            print("Run 'python bot.py' and choose 'Add user(s)' to sign in more accounts.")
+            return
+
+        if args.foreground:
+            run_sender(user_count, allow_login=True, create_missing=True)
+        else:
+            spawn_worker(user_count)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,8 @@ one integrated workflow for account management, chat generation, and sending.
 - Use Telegram usernames in generated message headers when available.
 - Retry temporary NVIDIA API timeouts and dropped connections.
 - Run through the main menu or use the generator as a standalone CLI.
+- Detach the sender into a background subprocess so it keeps sending after
+  Termux is closed, with a wake lock, PID file, and log file.
 
 ## Requirements
 
@@ -34,6 +36,10 @@ one integrated workflow for account management, chat generation, and sending.
 - Internet access
 
 The only third-party Python dependency is Telethon.
+
+Background mode uses the `termux-wake-lock` command, which ships with the core
+`termux-tools` package in a standard Termux install. No extra add-on is
+required.
 
 ## Install on Termux
 
@@ -69,7 +75,8 @@ NVIDIA_MODEL=meta/llama-3.1-70b-instruct
 ```
 
 Do not commit or share `.env` or any `session_userN.session` files. They
-contain credentials or authenticated Telegram session data.
+contain credentials or authenticated Telegram session data. `charrot.log` may
+contain account names and activity, so treat it as private too.
 
 The selected Telegram group is stored in `bot_config.json`. Use the
 `Change group` menu option to set a public username, public link, or accessible
@@ -82,23 +89,64 @@ python bot.py
 ```
 
 The terminal is cleared at startup and the compact orange CHARROT banner is
-shown once.
+shown once. Running `python bot.py menu` does the same thing.
 
 ### Main menu
 
-1. `Start` — ask how many accounts to use, display the selected `userN`
-   accounts, connect them, and replay `chat.txt`.
+1. `Start` — ask how many accounts to use, then run the sender in the
+   background (default) or in the foreground.
 2. `Change group` — update the Telegram group link.
 3. `Delete number` — remove a specific mapping and its session files.
 4. `Add user(s)` — sign in additional accounts and update `mappings.txt`.
 5. `Generate chat` — run the integrated AI chat generator and overwrite
    `chat.txt` after successful generation.
-6. `Exit` — close the program.
+6. `Background status` — show whether the background sender is running.
+7. `Stop background` — stop the background sender and release the wake lock.
+8. `Exit` — close the program.
 
 When Start requests an account count, CHARROT selects the lowest-numbered
-available mappings and prints their exact names before connecting. If more
-accounts are requested than currently exist, new `userN` mapping slots are
-created and Telethon requests their sign-in details.
+available mappings and prints their exact names before connecting. Sign in new
+accounts with `Add user(s)` first; background mode cannot answer Telegram login
+prompts.
+
+### Background mode (Termux)
+
+Android suspends or kills Termux when you leave the app, which stops a normal
+foreground script. CHARROT can move the sender into its own detached session so
+you can close Termux and keep sending:
+
+```bash
+python bot.py start --users 3
+```
+
+This starts a background subprocess, prints its PID and log path, acquires a
+wake lock with `termux-wake-lock`, and writes output to `charrot.log`. If
+`--users` is omitted, every account in `mappings.txt` is used. The log rotates
+to `charrot.log.1` when it grows past 1 MB.
+
+Manage it with:
+
+```bash
+python bot.py status        # is it running?
+python bot.py logs -n 100   # recent output
+python bot.py stop          # stop it and release the wake lock
+```
+
+To stay attached to the terminal instead (and allow interactive sign-in):
+
+```bash
+python bot.py start --users 3 --foreground
+```
+
+A wake lock keeps the CPU awake, but some Android versions still freeze or kill
+background apps. For reliability, set Termux battery usage to **Unrestricted**,
+disable app hibernation, and on vendor ROMs add Termux to the "never sleeping"
+or "protected apps" list. On Android 12 and newer, the phantom process killer
+may also need to be disabled with ADB.
+
+The background sender refuses to start when the requested account count is
+higher than the number of mappings, because it cannot prompt for a Telegram
+login code. Add those accounts from the interactive menu first.
 
 ## Recommended Workflow
 
@@ -107,8 +155,8 @@ created and Telethon requests their sign-in details.
 3. Choose `Add user(s)` to sign in the required Telegram accounts.
 4. Choose `Generate chat` and provide the requested conversation settings.
 5. Review `chat.txt`.
-6. Choose `Start`, enter the number of accounts to use, and confirm the
-   printed account selection.
+6. Choose `Start`, enter the number of accounts to use, and accept the
+   background prompt so the sender keeps running after Termux is closed.
 
 Only accounts that can access the configured group can resolve it and send
 messages.
@@ -189,6 +237,8 @@ python generate_chat.py \
 | `mappings.txt` | `userN` account names, display names, and usernames |
 | `chat.txt` | Conversation generated for and consumed by `bot.py` |
 | `session_userN.session` | Authenticated Telethon session for a Telegram account |
+| `charrot.pid` | PID of the running background sender |
+| `charrot.log` | Output from the background sender |
 | `requirements.txt` | Python dependencies |
 
 ## Mapping Format
@@ -275,6 +325,22 @@ python generate_chat.py \
 
 If failures continue, test a different Wi-Fi or mobile network and check
 whether a VPN, private DNS service, or firewall is interrupting the request.
+
+### Background sender stops when I leave Termux
+
+Check that it is actually running:
+
+```bash
+python bot.py status
+python bot.py logs -n 50
+```
+
+If it is not running, start it again. Then make sure Termux holds a wake lock:
+`termux-wake-lock` should be available in a normal Termux install. You can also
+use the wake lock button in the Termux notification. Set Termux battery usage
+to **Unrestricted** and disable app hibernation. On Android 12 and newer, the
+phantom process killer can still reap background children; see the background
+mode notes above.
 
 ### Group cannot be resolved
 
