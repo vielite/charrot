@@ -375,6 +375,8 @@ def load_speakers(mapping_path: str) -> list[str]:
                 continue
 
             rep_name, _display_name, username = parsed
+            if _display_name.strip().lower().startswith("unknown"):
+                continue
             speakers.append(username or rep_name)
 
     if not speakers:
