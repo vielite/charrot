@@ -228,9 +228,12 @@ def username_from_user(user):
     return f"@{user.username.lstrip('@')}"
 
 
-def prompt_int(prompt, minimum=1):
+def prompt_int(prompt, minimum=1, default=None):
     while True:
         answer = input(prompt).strip()
+        if not answer and default is not None:
+            return default
+
         try:
             value = int(answer)
         except ValueError:
@@ -447,23 +450,78 @@ def run_sender(user_count, allow_login=True, create_missing=True):
     return 0
 
 
+def login_accounts(user_count):
+    """Sign in the accounts Start will use, before any background worker starts.
+
+    Missing mappings are created first, then every selected account runs the
+    normal interactive Telethon login flow. The detached worker can therefore
+    rely on already-authorized session files.
+    """
+    config = load_config()
+    group_link = config["group_link"]
+    profiles = ensure_mappings_for_count(user_count)
+    selected_accounts = sorted(profiles, key=account_sort_key)[:user_count]
+    print("Selected accounts: " + ", ".join(selected_accounts))
+
+    signed_in = []
+    for rep_name in selected_accounts:
+        print(f"Connecting {rep_name}...")
+        client = None
+        try:
+            client, _peer, profile = connect_account(
+                rep_name,
+                group_link,
+                allow_login=True,
+            )
+        except Exception as e:
+            current = profiles.get(rep_name, {})
+            if not current.get("display_name") or current.get(
+                "display_name", ""
+            ).startswith("Unknown"):
+                profiles[rep_name] = {
+                    "display_name": "Unknown (failed to sign in)",
+                    "username": "",
+                }
+                write_mappings(profiles)
+            print(f"Could not sign in {rep_name}: {e}")
+            continue
+        else:
+            profiles[rep_name] = profile
+            write_mappings(profiles)
+            signed_in.append(rep_name)
+        finally:
+            if client is not None:
+                client.disconnect()
+
+    return signed_in
+
+
 def start_bot():
-    user_count = prompt_int(
-        "How many users do you want to add to the group? ",
-        minimum=1,
-    )
     profiles = read_mappings()
-    if user_count > len(profiles):
-        print(
-            f"Only {len(profiles)} account(s) are configured. "
-            "Use 'Add user(s)' to sign in more accounts first."
-        )
+    default_count = len(profiles) or None
+    prompt = "How many users do you want to add to the group? "
+    if default_count:
+        prompt += f"[Enter for all {default_count}] "
+    user_count = prompt_int(prompt, minimum=1, default=default_count)
+
+    signed_in = login_accounts(user_count)
+    if not signed_in:
+        print("No accounts were signed in, so there is nothing to send.")
         return
+
+    if len(signed_in) < user_count:
+        print(
+            f"{len(signed_in)} of {user_count} account(s) signed in; "
+            "the others will be skipped."
+        )
+    else:
+        print(f"All {user_count} account(s) are signed in.")
+
     answer = input(
         "Run in the background so it keeps sending after you leave Termux? [Y/n]: "
     ).strip().lower()
     if answer in {"n", "no"}:
-        run_sender(user_count)
+        run_sender(user_count, allow_login=True, create_missing=False)
     else:
         spawn_worker(user_count)
 

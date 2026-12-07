@@ -93,8 +93,8 @@ shown once. Running `python bot.py menu` does the same thing.
 
 ### Main menu
 
-1. `Start` — ask how many accounts to use, then run the sender in the
-   background (default) or in the foreground.
+1. `Start` — ask how many accounts to use, sign them in, then run the
+   sender in the background (default) or in the foreground.
 2. `Change group` — update the Telegram group link.
 3. `Delete number` — remove a specific mapping and its session files.
 4. `Add user(s)` — sign in additional accounts and update `mappings.txt`.
@@ -104,10 +104,11 @@ shown once. Running `python bot.py menu` does the same thing.
 7. `Stop background` — stop the background sender and release the wake lock.
 8. `Exit` — close the program.
 
-When Start requests an account count, CHARROT selects the lowest-numbered
-available mappings and prints their exact names before connecting. Sign in new
-accounts with `Add user(s)` first; background mode cannot answer Telegram login
-prompts.
+When Start requests an account count, CHARROT creates any missing mappings,
+then signs those accounts in interactively and joins them to the configured
+group before asking whether to run in the background. Sign-in always happens in
+the foreground, so the detached worker only ever uses already-authorized
+sessions.
 
 ### Background mode (Termux)
 
@@ -144,9 +145,10 @@ disable app hibernation, and on vendor ROMs add Termux to the "never sleeping"
 or "protected apps" list. On Android 12 and newer, the phantom process killer
 may also need to be disabled with ADB.
 
-The background sender refuses to start when the requested account count is
+The `start` CLI subcommand refuses to start when the requested account count is
 higher than the number of mappings, because it cannot prompt for a Telegram
-login code. Add those accounts from the interactive menu first.
+login code. Use the menu's `Start` option to create and sign in new accounts
+first.
 
 ## Recommended Workflow
 
@@ -155,7 +157,8 @@ login code. Add those accounts from the interactive menu first.
 3. Choose `Add user(s)` to sign in the required Telegram accounts.
 4. Choose `Generate chat` and provide the requested conversation settings.
 5. Review `chat.txt`.
-6. Choose `Start`, enter the number of accounts to use, and accept the
+6. Choose `Start`, enter the number of accounts to use, and complete any
+   Telegram sign-in prompts. Once the accounts are signed in, accept the
    background prompt so the sender keeps running after Termux is closed.
 
 Only accounts that can access the configured group can resolve it and send
